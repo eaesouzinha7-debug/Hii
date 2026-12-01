@@ -1,0 +1,976 @@
+# Arquivo ÚNICO.  Caminho no GitHub:  .github/workflows/streamflix_plus.yml
+# Depois de salvar: aba Actions > streamflix_plus > Run workflow.
+# Ao terminar (~2 min), baixe o artefato "StreamFlixPlus" (contém StreamFlixPlus.dylib).
+# No app: toque com 3 dedos para o painel; segure o dedo no vídeo para 2x.
+
+name: streamflix_plus
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Criar StreamFlixPlus.m
+        run: |
+          cat > StreamFlixPlus.m <<'SF_EOF'
+          // StreamFlixPlus.m  (tweak dedicado ao StreamFlix)
+          //
+          //  O StreamFlix já tem PiP automático, timer de sono, pular abertura, reforço
+          //  de diálogo e troca de qualidade. Este tweak acrescenta o que ele NÃO tem:
+          //
+          //  1) Áudio em português automático, quando o vídeo tiver essa faixa.
+          //  2) Segurar na tela = 2x (volta ao normal ao soltar). Vale para VLC e AVPlayer.
+          //  3) Buffer maior no VLC (menos travadas em conexão ruim).
+          //  4) Sincronia do áudio (VLC): adianta/atrasa o som, ótimo para dublagens
+          //     de outras fontes que chegam fora de sincronia.
+          //  5) Estatísticas ao vivo na tela (resolução, fps, bitrate).
+          //  6) Diagnóstico de legendas: mostra, SÓ como leitura (não altera nada),
+          //     o endereço e um resumo do pedido que o próprio app faz para a lista
+          //     de legendas de cada título, para comparar com o que o site mostra.
+          //
+          //  PAINEL: toque com 3 dedos. Liga/desliga cada recurso, ajusta a sincronia
+          //  do áudio e mostra as faixas do vídeo atual.
+          //
+          // Sem Substrate: tudo via runtime do Objective-C, carregado na abertura do app.
+
+          #import <UIKit/UIKit.h>
+          #import <AVFoundation/AVFoundation.h>
+          #import <objc/runtime.h>
+          #import <objc/message.h>
+          #include <stdint.h>
+          #include <math.h>
+
+          #pragma mark - Opções (liga/desliga)
+
+          typedef NS_ENUM(int, SFFlag) {
+              SFFAudioPT = 0,
+              SFFHold,
+              SFFBuffer,
+              SFFStats,
+              SFFSubDiag,
+              SFFCount
+          };
+
+          static BOOL gOn[SFFCount];
+          static const BOOL kFlagDefault[SFFCount] = { YES, YES, YES, NO, YES };
+          static NSString *const kFlagTitles[SFFCount] = {
+              @"Áudio em português automático",
+              @"Segurar na tela = 2x",
+              @"Buffer maior (VLC)",
+              @"Estatísticas do vídeo na tela",
+              @"Diagnóstico de legendas (somente leitura)"
+          };
+
+          static NSString *SFFlagKey(int i) {
+              return [NSString stringWithFormat:@"sfp_flag_v1_%d", i];
+          }
+
+          static void SFLoadFlags(void) {
+              NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+              for (int i = 0; i < SFFCount; i++) {
+                  id v = [ud objectForKey:SFFlagKey(i)];
+                  gOn[i] = v ? [v boolValue] : kFlagDefault[i];
+              }
+          }
+
+          static const void *kWindowKey = &kWindowKey;
+          static const void *kAVKey = &kAVKey;
+
+          static __weak id gVLC = nil;
+          static NSString *gLastNote = @"nenhum vídeo analisado ainda";
+          static NSString *gAudioNote = nil;
+
+          #pragma mark - Hook genérico (com registro para o diagnóstico)
+
+          static int gHooksOK = 0;
+          static int gHooksTotal = 0;
+          static NSMutableString *gHooksFailed = nil;
+
+          static BOOL SFHook(Class cls, SEL sel, IMP imp, IMP *orig) {
+              gHooksTotal++;
+              BOOL ok = NO;
+              Method m = (cls && sel) ? class_getInstanceMethod(cls, sel) : NULL;
+              if (m && imp && orig) {
+                  BOOL inherited = NO;
+                  Class sup = class_getSuperclass(cls);
+                  if (sup) {
+                      Method sm = class_getInstanceMethod(sup, sel);
+                      if (sm && method_getImplementation(sm) == method_getImplementation(m)) inherited = YES;
+                  }
+                  if (!inherited) {
+                      *orig = method_setImplementation(m, imp);
+                      ok = (*orig != NULL);
+                  }
+              }
+              if (ok) {
+                  gHooksOK++;
+              } else {
+                  if (!gHooksFailed) gHooksFailed = [NSMutableString string];
+                  [gHooksFailed appendFormat:@"%@%@.%@", gHooksFailed.length ? @", " : @"",
+                   cls ? NSStringFromClass(cls) : @"?", sel ? NSStringFromSelector(sel) : @"?"];
+              }
+              return ok;
+          }
+
+          #pragma mark - Utilidades
+
+          static id SFKV(id obj, NSString *path) {
+              if (!obj) return nil;
+              @try {
+                  return [obj valueForKeyPath:path];
+              } @catch (NSException *e) {
+                  return nil;
+              }
+          }
+
+          static NSArray<UIWindow *> *SFAllWindows(void) {
+              NSMutableArray<UIWindow *> *out = [NSMutableArray array];
+              UIApplication *app = [UIApplication sharedApplication];
+              if (!app) return out;
+              if (@available(iOS 13.0, *)) {
+                  for (UIScene *sc in app.connectedScenes) {
+                      if ([sc isKindOfClass:[UIWindowScene class]]) {
+                          [out addObjectsFromArray:((UIWindowScene *)sc).windows];
+                      }
+                  }
+              }
+              if (out.count == 0) {
+                  [out addObjectsFromArray:app.windows];
+              }
+              return out;
+          }
+
+          static UIWindow *SFKeyWindow(void) {
+              NSArray<UIWindow *> *all = SFAllWindows();
+              for (UIWindow *w in all) {
+                  if (w.isKeyWindow) return w;
+              }
+              return all.firstObject;
+          }
+
+          static UIViewController *SFTopController(void) {
+              UIViewController *vc = SFKeyWindow().rootViewController;
+              while (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) {
+                  vc = vc.presentedViewController;
+              }
+              return vc;
+          }
+
+          static void SFCollectPlayerLayers(CALayer *layer, NSMutableArray<AVPlayerLayer *> *out) {
+              if ([layer isKindOfClass:[AVPlayerLayer class]] && ((AVPlayerLayer *)layer).player) {
+                  [out addObject:(AVPlayerLayer *)layer];
+              }
+              for (CALayer *sub in layer.sublayers) {
+                  SFCollectPlayerLayers(sub, out);
+              }
+          }
+
+          // AVPlayer que está tocando agora em qualquer janela.
+          static AVPlayer *SFActiveAV(void) {
+              for (UIWindow *w in SFAllWindows()) {
+                  NSMutableArray<AVPlayerLayer *> *layers = [NSMutableArray array];
+                  SFCollectPlayerLayers(w.layer, layers);
+                  for (AVPlayerLayer *l in layers) {
+                      AVPlayer *p = l.player;
+                      if (p && p.rate > 0.0f) return p;
+                  }
+              }
+              return nil;
+          }
+
+          // VLC que está tocando agora.
+          static id SFActiveVLC(void) {
+              id v = gVLC;
+              if (!v) return nil;
+              SEL ip = NSSelectorFromString(@"isPlaying");
+              if (![v respondsToSelector:ip]) return nil;
+              BOOL playing = ((BOOL (*)(id, SEL))objc_msgSend)(v, ip);
+              return playing ? v : nil;
+          }
+
+          #pragma mark - Reconhecer "português" no nome de uma faixa
+
+          static BOOL SFIsPT(id name) {
+              static NSRegularExpression *rx = nil;
+              static dispatch_once_t once;
+              dispatch_once(&once, ^{
+                  rx = [NSRegularExpression
+                        regularExpressionWithPattern:@"portugu|\\bpt(?:[-_ ]?br|[-_ ]?pt)?\\b|brazil|brasil|\\bpor\\b"
+                                             options:NSRegularExpressionCaseInsensitive
+                                               error:nil];
+              });
+              if (![name isKindOfClass:[NSString class]]) return NO;
+              NSString *s = (NSString *)name;
+              return [rx firstMatchInString:s options:0 range:NSMakeRange(0, s.length)] != nil;
+          }
+
+          #pragma mark - VLC: áudio em português
+
+          // 0 = faixas ainda não apareceram | 1 = português escolhido | 2 = não existe português
+          static int SFTrySelectPT(id player) {
+              SEL namesSel = NSSelectorFromString(@"audioTrackNames");
+              SEL idxSel = NSSelectorFromString(@"audioTrackIndexes");
+              SEL curSel = NSSelectorFromString(@"currentAudioTrackIndex");
+              SEL setSel = NSSelectorFromString(@"setCurrentAudioTrackIndex:");
+              if (![player respondsToSelector:namesSel] || ![player respondsToSelector:idxSel] ||
+                  ![player respondsToSelector:curSel] || ![player respondsToSelector:setSel]) {
+                  return 2;
+              }
+              id names = ((id (*)(id, SEL))objc_msgSend)(player, namesSel);
+              id idxs = ((id (*)(id, SEL))objc_msgSend)(player, idxSel);
+              if (![names isKindOfClass:[NSArray class]] || ![idxs isKindOfClass:[NSArray class]]) return 0;
+              NSArray *n = (NSArray *)names;
+              NSArray *ix = (NSArray *)idxs;
+              if (n.count < 2 || n.count != ix.count) return 0;
+
+              for (NSUInteger i = 0; i < n.count; i++) {
+                  int32_t trackIndex = (int32_t)[ix[i] intValue];
+                  if (trackIndex < 0) continue;
+                  if (SFIsPT(n[i])) {
+                      int32_t cur = ((int32_t (*)(id, SEL))objc_msgSend)(player, curSel);
+                      if (cur != trackIndex) {
+                          ((void (*)(id, SEL, int32_t))objc_msgSend)(player, setSel, trackIndex);
+                      }
+                      gLastNote = [NSString stringWithFormat:@"português escolhido: %@", n[i]];
+                      return 1;
+                  }
+              }
+              gLastNote = [NSString stringWithFormat:@"este vídeo não tem faixa em português (%lu faixas)",
+                           (unsigned long)n.count];
+              return 2;
+          }
+
+          static void SFWatchVLC(id player) {
+              __weak id wp = player;
+              __block int tries = 0;
+              [NSTimer scheduledTimerWithTimeInterval:0.8 repeats:YES block:^(NSTimer *t) {
+                  id p = wp;
+                  tries++;
+                  if (!p || tries > 25 || !gOn[SFFAudioPT]) {
+                      if (p && tries > 25 && gOn[SFFAudioPT]) gLastNote = @"as faixas de áudio não apareceram a tempo";
+                      [t invalidate];
+                      return;
+                  }
+                  @try {
+                      if (SFTrySelectPT(p) != 0) [t invalidate];
+                  } @catch (NSException *e) {
+                      [t invalidate];
+                  }
+              }];
+          }
+
+          static IMP s_origVLCPlay = NULL;
+
+          static void SFVLCPlay(id me, SEL sel) {
+              ((void (*)(id, SEL))s_origVLCPlay)(me, sel);
+              gVLC = me;
+              if (!gOn[SFFAudioPT]) return;
+              gLastNote = @"procurando faixa em português...";
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  SFWatchVLC(me);
+              });
+          }
+
+          #pragma mark - VLC: buffer maior
+
+          static IMP s_origMediaURL = NULL;
+          static IMP s_origMediaPath = NULL;
+
+          static void SFAddCaching(id media) {
+              if (!media || !gOn[SFFBuffer]) return;
+              SEL s = NSSelectorFromString(@"addOptions:");
+              if ([media respondsToSelector:s]) {
+                  @try {
+                      ((void (*)(id, SEL, id))objc_msgSend)(media, s, @{ @"network-caching" : @3000 });
+                  } @catch (NSException *e) {
+                  }
+              }
+          }
+
+          static id SFMediaInitURL(id me, SEL sel, id url) {
+              id r = ((id (*)(id, SEL, id))s_origMediaURL)(me, sel, url);
+              SFAddCaching(r);
+              return r;
+          }
+
+          static id SFMediaInitPath(id me, SEL sel, id path) {
+              id r = ((id (*)(id, SEL, id))s_origMediaPath)(me, sel, path);
+              SFAddCaching(r);
+              return r;
+          }
+
+          #pragma mark - AVPlayer: preferir áudio em português
+
+          static IMP s_origAVPlay = NULL;
+
+          static void SFAVPlay(AVPlayer *p, SEL sel) {
+              if (gOn[SFFAudioPT] && p && !objc_getAssociatedObject(p, kAVKey)) {
+                  objc_setAssociatedObject(p, kAVKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                  @try {
+                      AVPlayerMediaSelectionCriteria *c =
+                          [[AVPlayerMediaSelectionCriteria alloc] initWithPreferredLanguages:@[@"pt-BR", @"pt-PT", @"pt"]
+                                                                preferredMediaCharacteristics:nil];
+                      p.appliesMediaSelectionCriteriaAutomatically = YES;
+                      [p setMediaSelectionCriteria:c forMediaCharacteristic:AVMediaCharacteristicAudible];
+                  } @catch (NSException *e) {
+                  }
+              }
+              ((void (*)(id, SEL))s_origAVPlay)(p, sel);
+          }
+
+          static BOOL gVLCHooked = NO;
+          static BOOL gAVHooked = NO;
+
+          static void SFInstallHooks(void) {
+              if (!gVLCHooked) {
+                  Class v = NSClassFromString(@"VLCMediaPlayer");
+                  Class m = NSClassFromString(@"VLCMedia");
+                  if (v && m) {
+                      gVLCHooked = YES;
+                      SFHook(v, NSSelectorFromString(@"play"), (IMP)SFVLCPlay, &s_origVLCPlay);
+                      SFHook(m, NSSelectorFromString(@"initWithURL:"), (IMP)SFMediaInitURL, &s_origMediaURL);
+                      SFHook(m, NSSelectorFromString(@"initWithPath:"), (IMP)SFMediaInitPath, &s_origMediaPath);
+                  }
+              }
+              if (!gAVHooked) {
+                  gAVHooked = YES;
+                  SFHook([AVPlayer class], NSSelectorFromString(@"play"), (IMP)SFAVPlay, &s_origAVPlay);
+              }
+          }
+
+          #pragma mark - Sincronia do áudio (VLC)
+
+          static NSInteger SFAudioDelay(void) {
+              id v = gVLC;
+              SEL g = NSSelectorFromString(@"currentAudioPlaybackDelay");
+              if (!v || ![v respondsToSelector:g]) return 0;
+              return ((NSInteger (*)(id, SEL))objc_msgSend)(v, g);
+          }
+
+          // deltaMicros em microssegundos; reset zera.
+          static void SFAdjustAudioDelay(NSInteger deltaMicros, BOOL reset) {
+              id v = gVLC;
+              SEL s = NSSelectorFromString(@"setCurrentAudioPlaybackDelay:");
+              if (!v || ![v respondsToSelector:s]) return;
+              NSInteger nv = reset ? 0 : SFAudioDelay() + deltaMicros;
+              ((void (*)(id, SEL, NSInteger))objc_msgSend)(v, s, nv);
+          }
+
+          #pragma mark - Estatísticas ao vivo
+
+          static UILabel *gStatsLabel = nil;
+          static NSTimer *gStatsTimer = nil;
+
+          static NSString *SFStatsText(void) {
+              id v = SFActiveVLC();
+              if (v) {
+                  NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithObject:@"VLC"];
+                  id sz = SFKV(v, @"videoSize");
+                  if ([sz isKindOfClass:[NSValue class]]) {
+                      CGSize s = [(NSValue *)sz CGSizeValue];
+                      if (s.width > 0) [parts addObject:[NSString stringWithFormat:@"%.0fx%.0f", s.width, s.height]];
+                  }
+                  float fps = [SFKV(v, @"framesPerSecond") floatValue];
+                  if (fps > 0.0f) [parts addObject:[NSString stringWithFormat:@"%.0f fps", fps]];
+                  long long lost = [SFKV(v, @"media.statistics.lostPictures") longLongValue];
+                  if (lost > 0) [parts addObject:[NSString stringWithFormat:@"perdidos %lld", lost]];
+                  NSInteger d = SFAudioDelay();
+                  if (d != 0) [parts addObject:[NSString stringWithFormat:@"áudio %+.1fs", d / 1000000.0]];
+                  return [parts componentsJoinedByString:@" • "];
+              }
+              AVPlayer *p = SFActiveAV();
+              if (p) {
+                  NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithObject:@"AVPlayer"];
+                  AVPlayerItem *item = p.currentItem;
+                  CGSize s = item.presentationSize;
+                  if (s.width > 0) [parts addObject:[NSString stringWithFormat:@"%.0fx%.0f", s.width, s.height]];
+                  AVPlayerItemAccessLogEvent *ev = item.accessLog.events.lastObject;
+                  if (ev && ev.observedBitrate > 0) {
+                      [parts addObject:[NSString stringWithFormat:@"%.1f Mbps", ev.observedBitrate / 1000000.0]];
+                  }
+                  if (p.rate != 1.0f) [parts addObject:[NSString stringWithFormat:@"%.2gx", p.rate]];
+                  return [parts componentsJoinedByString:@" • "];
+              }
+              return nil;
+          }
+
+          static void SFUpdateStats(void) {
+              UIWindow *w = SFKeyWindow();
+              NSString *txt = (gOn[SFFStats] && w) ? SFStatsText() : nil;
+              if (!txt) {
+                  gStatsLabel.hidden = YES;
+                  return;
+              }
+              if (!gStatsLabel) {
+                  gStatsLabel = [UILabel new];
+                  gStatsLabel.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];
+                  gStatsLabel.textColor = [UIColor whiteColor];
+                  gStatsLabel.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.6];
+                  gStatsLabel.layer.cornerRadius = 4.0;
+                  gStatsLabel.layer.masksToBounds = YES;
+                  gStatsLabel.userInteractionEnabled = NO;
+              }
+              if (gStatsLabel.superview != w) [w addSubview:gStatsLabel];
+              gStatsLabel.hidden = NO;
+              gStatsLabel.text = [NSString stringWithFormat:@" %@ ", txt];
+              [gStatsLabel sizeToFit];
+              CGFloat x = MAX(w.safeAreaInsets.left, 8.0) + 8.0;
+              CGFloat y = MAX(w.safeAreaInsets.top, 8.0) + 4.0;
+              gStatsLabel.frame = CGRectMake(x, y, gStatsLabel.bounds.size.width, 22.0);
+              [w bringSubviewToFront:gStatsLabel];
+          }
+
+          static void SFApplyStatsFlag(void) {
+              if (gOn[SFFStats]) {
+                  if (!gStatsTimer) {
+                      gStatsTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+                          SFUpdateStats();
+                      }];
+                  }
+                  SFUpdateStats();
+              } else {
+                  [gStatsTimer invalidate];
+                  gStatsTimer = nil;
+                  gStatsLabel.hidden = YES;
+              }
+          }
+
+          #pragma mark - Diagnóstico de legendas (somente leitura, não altera o pedido)
+
+          // Guarda as últimas respostas de endpoints com "subtitle" no endereço, para
+          // comparar com o que o site (watch.streamflix.one) usa para o mesmo título.
+          // Não muda nada no pedido nem na resposta: só observa o que o app já faz.
+          static NSMutableString *gSubDiagLog = nil;
+          static const void *kSFHandledKey = &kSFHandledKey;
+
+          static NSString *SFRedactedURL(NSURL *u) {
+              NSURLComponents *c = [NSURLComponents componentsWithURL:u resolvingAgainstBaseURL:NO];
+              NSMutableArray<NSString *> *names = [NSMutableArray array];
+              for (NSURLQueryItem *q in c.queryItems) {
+                  // Mantém o NOME do parâmetro (ex.: id, lang), esconde o VALOR.
+                  [names addObject:[q.name stringByAppendingString:@"=…"]];
+              }
+              c.query = nil;
+              c.fragment = nil;
+              NSString *base = c.string ?: u.absoluteString;
+              return names.count ? [NSString stringWithFormat:@"%@?%@", base, [names componentsJoinedByString:@"&"]] : base;
+          }
+
+          static BOOL SFIsSubtitleURL(NSURL *u) {
+              NSString *s = u.absoluteString.lowercaseString;
+              return [s containsString:@"subtitle"];
+          }
+
+          // Conta grupos/faixas de forma genérica (sem depender do formato exato do JSON).
+          static NSString *SFSummarizeJSON(NSData *data) {
+              if (!data.length) return @"(resposta vazia)";
+              NSError *err = nil;
+              id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+              if (!obj) return [NSString stringWithFormat:@"(não é JSON: %lu bytes)", (unsigned long)data.length];
+              NSMutableString *out = [NSMutableString string];
+              if ([obj isKindOfClass:[NSArray class]]) {
+                  NSArray *arr = (NSArray *)obj;
+                  [out appendFormat:@"lista com %lu item(ns)", (unsigned long)arr.count];
+                  NSMutableArray<NSString *> *names = [NSMutableArray array];
+                  for (id item in arr) {
+                      if ([item isKindOfClass:[NSDictionary class]]) {
+                          id n = item[@"name"];
+                          id tr = item[@"tracks"];
+                          NSInteger tc = [tr isKindOfClass:[NSArray class]] ? ((NSArray *)tr).count : -1;
+                          if (n) {
+                              [names addObject:tc >= 0 ? [NSString stringWithFormat:@"%@ (%ld)", n, (long)tc] : [n description]];
+                          }
+                      }
+                  }
+                  if (names.count) [out appendFormat:@": %@", [names componentsJoinedByString:@", "]];
+              } else if ([obj isKindOfClass:[NSDictionary class]]) {
+                  [out appendFormat:@"objeto com %lu chave(s): %@", (unsigned long)((NSDictionary *)obj).count,
+                   [((NSDictionary *)obj).allKeys componentsJoinedByString:@", "]];
+              } else {
+                  [out appendString:[obj description]];
+              }
+              return out;
+          }
+
+          @interface SFSubtitleSniffer : NSURLProtocol
+          @end
+
+          @implementation SFSubtitleSniffer
+
+          + (BOOL)canInitWithRequest:(NSURLRequest *)request {
+              if (!gOn[SFFSubDiag]) return NO;
+              if ([NSURLProtocol propertyForKey:@"SFSubtitleSnifferHandled" inRequest:request]) return NO;   // evita laço
+              return request.URL && SFIsSubtitleURL(request.URL);
+          }
+
+          + (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request {
+              return request;
+          }
+
+          - (void)startLoading {
+              NSMutableURLRequest *req = [self.request mutableCopy];
+              [NSURLProtocol setProperty:@YES forKey:@"SFSubtitleSnifferHandled" inRequest:req];
+              NSString *safeURL = SFRedactedURL(req.URL);
+              __weak SFSubtitleSniffer *weakSelf = self;
+              NSURLSessionDataTask *task =
+                  [[NSURLSession sharedSession] dataTaskWithRequest:req
+                                                  completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
+                      SFSubtitleSniffer *s = weakSelf;
+                      if (!s) return;
+                      // Passa a resposta para o app, sem alterar nada (é só observação).
+                      if (error) {
+                          [s.client URLProtocol:s didFailWithError:error];
+                      } else {
+                          [s.client URLProtocol:s didReceiveResponse:resp cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+                          if (data) [s.client URLProtocol:s didLoadData:data];
+                          [s.client URLProtocolDidFinishLoading:s];
+                      }
+                      NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+                      NSString *entry = [NSString stringWithFormat:@"%@ -> HTTP %ld\n%@\n\n",
+                                         safeURL, (long)code, SFSummarizeJSON(data)];
+                      dispatch_async(dispatch_get_main_queue(), ^{
+                          if (!gSubDiagLog) gSubDiagLog = [NSMutableString string];
+                          [gSubDiagLog appendString:entry];
+                          if (gSubDiagLog.length > 8000) {
+                              [gSubDiagLog deleteCharactersInRange:NSMakeRange(0, gSubDiagLog.length - 8000)];
+                          }
+                      });
+                  }];
+              [task resume];
+          }
+
+          - (void)stopLoading {
+          }
+
+          @end
+
+          static void SFInstallSubtitleSniffer(void) {
+              [NSURLProtocol registerClass:[SFSubtitleSniffer class]];
+          }
+
+          #pragma mark - Painel (toque com 3 dedos)
+
+          static NSString *SFDiagnosticText(void) {
+              NSMutableString *t = [NSMutableString string];
+              NSBundle *mb = [NSBundle mainBundle];
+              [t appendFormat:@"App: %@ %@\n", [mb objectForInfoDictionaryKey:@"CFBundleName"] ?: @"?",
+               [mb objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?"];
+              [t appendFormat:@"Ganchos: %d de %d ativos\n", gHooksOK, gHooksTotal];
+              if (gHooksFailed.length) [t appendFormat:@"Sem efeito: %@\n", gHooksFailed];
+
+              id v = gVLC;
+              SEL namesSel = NSSelectorFromString(@"audioTrackNames");
+              SEL idxSel = NSSelectorFromString(@"audioTrackIndexes");
+              SEL curSel = NSSelectorFromString(@"currentAudioTrackIndex");
+              if (v && [v respondsToSelector:namesSel] && [v respondsToSelector:idxSel]) {
+                  id names = ((id (*)(id, SEL))objc_msgSend)(v, namesSel);
+                  id idxs = ((id (*)(id, SEL))objc_msgSend)(v, idxSel);
+                  int32_t cur = [v respondsToSelector:curSel] ? ((int32_t (*)(id, SEL))objc_msgSend)(v, curSel) : -9;
+                  if ([names isKindOfClass:[NSArray class]] && [idxs isKindOfClass:[NSArray class]]) {
+                      NSArray *n = (NSArray *)names;
+                      NSArray *ix = (NSArray *)idxs;
+                      [t appendFormat:@"Faixas de áudio (VLC): %lu\n", (unsigned long)n.count];
+                      for (NSUInteger i = 0; i < n.count && i < ix.count; i++) {
+                          int32_t trackIndex = (int32_t)[ix[i] intValue];
+                          [t appendFormat:@"  %@ %@%@\n", trackIndex == cur ? @"▶" : @" ", n[i],
+                           SFIsPT(n[i]) ? @"  ← português" : @""];
+                      }
+                  }
+                  [t appendFormat:@"Sincronia do áudio: %+.1f s\n", SFAudioDelay() / 1000000.0];
+              } else {
+                  [t appendString:@"Faixas de áudio: nenhum vídeo do VLC ativo\n"];
+              }
+              [t appendFormat:@"Resultado: %@\n", gLastNote];
+              [t appendFormat:@"Pedidos de legenda vistos: %@\n", gSubDiagLog.length ? @"sim (veja 'Copiar legendas')" : @"nenhum ainda"];
+              NSString *st = SFStatsText();
+              [t appendFormat:@"Vídeo agora: %@\n", st ?: @"nenhum vídeo ativo"];
+
+              NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+              for (NSString *k in @[@"sf.lastSubtitleLanguage", @"sf.downloadQuality"]) {
+                  id val = [ud objectForKey:k];
+                  [t appendFormat:@"%@ = %@\n", k, val ? [val description] : @"(vazio)"];
+              }
+              return t;
+          }
+
+          static NSString *gPanelNote = nil;
+
+          static void SFShowPanel(void) {
+              UIViewController *top = SFTopController();
+              if (!top || [top isKindOfClass:[UIAlertController class]]) return;
+
+              NSString *msg = SFDiagnosticText();
+              if (gPanelNote.length) {
+                  msg = [NSString stringWithFormat:@"%@\n\n%@", gPanelNote, msg];
+                  gPanelNote = nil;
+              }
+              UIAlertController *ac =
+                  [UIAlertController alertControllerWithTitle:@"StreamFlixPlus"
+                                                      message:msg
+                                               preferredStyle:UIAlertControllerStyleAlert];
+              void (^reopen)(void) = ^{
+                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                                 dispatch_get_main_queue(), ^{
+                      SFShowPanel();
+                  });
+              };
+              for (int i = 0; i < SFFCount; i++) {
+                  int idx = i;
+                  NSString *title = [NSString stringWithFormat:@"%@ %@", gOn[i] ? @"✅" : @"⬜️", kFlagTitles[i]];
+                  [ac addAction:[UIAlertAction actionWithTitle:title
+                                                         style:UIAlertActionStyleDefault
+                                                       handler:^(UIAlertAction *action) {
+                      gOn[idx] = !gOn[idx];
+                      [[NSUserDefaults standardUserDefaults] setBool:gOn[idx] forKey:SFFlagKey(idx)];
+                      if (idx == SFFStats) SFApplyStatsFlag();
+                      reopen();
+                  }]];
+              }
+              // Sincronia do áudio: só existe quando o vídeo atual é do VLC.
+              if (gVLC) {
+                  NSArray<NSArray *> *steps = @[
+                      @[@"🔊 Atrasar o áudio 0,1 s", @(100000)],
+                      @[@"🔊 Atrasar o áudio 0,5 s", @(500000)],
+                      @[@"🔊 Adiantar o áudio 0,1 s", @(-100000)],
+                      @[@"🔊 Adiantar o áudio 0,5 s", @(-500000)]
+                  ];
+                  for (NSArray *st in steps) {
+                      NSInteger delta = [st[1] integerValue];
+                      [ac addAction:[UIAlertAction actionWithTitle:st[0]
+                                                             style:UIAlertActionStyleDefault
+                                                           handler:^(UIAlertAction *action) {
+                          SFAdjustAudioDelay(delta, NO);
+                          gPanelNote = [NSString stringWithFormat:@"Sincronia do áudio: %+.1f s", SFAudioDelay() / 1000000.0];
+                          reopen();
+                      }]];
+                  }
+                  [ac addAction:[UIAlertAction actionWithTitle:@"🔊 Zerar a sincronia do áudio"
+                                                         style:UIAlertActionStyleDefault
+                                                       handler:^(UIAlertAction *action) {
+                      SFAdjustAudioDelay(0, YES);
+                      gPanelNote = @"Sincronia do áudio zerada";
+                      reopen();
+                  }]];
+              }
+              [ac addAction:[UIAlertAction actionWithTitle:@"📋 Copiar pedidos de legenda"
+                                                     style:UIAlertActionStyleDefault
+                                                   handler:^(UIAlertAction *action) {
+                  NSString *t = gSubDiagLog.length ? gSubDiagLog
+                      : @"(nenhum pedido de legenda visto ainda: abra um filme e o menu de legendas)";
+                  [UIPasteboard generalPasteboard].string = t;
+                  gPanelNote = @"✔ Copiado. Cole aqui para eu comparar com o que o site usa.";
+                  reopen();
+              }]];
+              [ac addAction:[UIAlertAction actionWithTitle:@"📋 Copiar diagnóstico"
+                                                     style:UIAlertActionStyleDefault
+                                                   handler:^(UIAlertAction *action) {
+                  [UIPasteboard generalPasteboard].string = SFDiagnosticText();
+                  gPanelNote = @"✔ Diagnóstico copiado. Cole na conversa.";
+                  reopen();
+              }]];
+              [ac addAction:[UIAlertAction actionWithTitle:@"Fechar" style:UIAlertActionStyleCancel handler:nil]];
+              [top presentViewController:ac animated:YES completion:nil];
+          }
+
+          #pragma mark - Gestos: segurar = 2x, 3 dedos = painel
+
+          static const float kBoostRate = 2.0f;
+
+          @interface SFHandler : NSObject <UIGestureRecognizerDelegate>
+          + (instancetype)shared;
+          - (void)onThreeFingerTap:(UITapGestureRecognizer *)g;
+          - (void)onLongPress:(UILongPressGestureRecognizer *)g;
+          - (void)endBoost;
+          @end
+
+          @implementation SFHandler {
+              __weak id _vlc;
+              __weak AVPlayer *_av;
+              __weak UILongPressGestureRecognizer *_activeGR;
+              float _restore;
+              BOOL _boosting;
+              UILabel *_badge;
+              NSTimer *_watchdog;
+          }
+
+          + (instancetype)shared {
+              static SFHandler *s;
+              static dispatch_once_t once;
+              dispatch_once(&once, ^{ s = [SFHandler new]; });
+              return s;
+          }
+
+          - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+              if ([g isKindOfClass:[UITapGestureRecognizer class]]) return YES;
+              if (!gOn[SFFHold]) return NO;
+              if (_boosting) {
+                  UILongPressGestureRecognizer *a = _activeGR;
+                  if (a && (a.state == UIGestureRecognizerStateBegan || a.state == UIGestureRecognizerStateChanged)) {
+                      return NO;
+                  }
+                  [self endBoost];
+              }
+              return SFActiveVLC() != nil || SFActiveAV() != nil;
+          }
+
+          - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
+          shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+              return YES;
+          }
+
+          - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
+              UIView *v = touch.view;
+              while (v && v != g.view) {
+                  if ([v isKindOfClass:[UIControl class]]) return NO;
+                  v = v.superview;
+              }
+              return YES;
+          }
+
+          - (void)onThreeFingerTap:(UITapGestureRecognizer *)g {
+              if (g.state != UIGestureRecognizerStateEnded) return;
+              SFShowPanel();
+          }
+
+          - (void)onLongPress:(UILongPressGestureRecognizer *)g {
+              switch (g.state) {
+                  case UIGestureRecognizerStateBegan:
+                      [self beginBoostWith:g];
+                      break;
+                  case UIGestureRecognizerStateEnded:
+                  case UIGestureRecognizerStateCancelled:
+                  case UIGestureRecognizerStateFailed:
+                      [self endBoost];
+                      break;
+                  default:
+                      break;
+              }
+          }
+
+          - (void)beginBoostWith:(UILongPressGestureRecognizer *)g {
+              if (_boosting) return;
+              SEL rateSel = NSSelectorFromString(@"rate");
+              SEL setSel = NSSelectorFromString(@"setRate:");
+
+              id vlc = SFActiveVLC();
+              if (vlc && [vlc respondsToSelector:rateSel] && [vlc respondsToSelector:setSel]) {
+                  float cur = ((float (*)(id, SEL))objc_msgSend)(vlc, rateSel);
+                  if (cur >= kBoostRate - 0.05f) return;
+                  _restore = cur > 0.05f ? cur : 1.0f;
+                  _vlc = vlc;
+                  _av = nil;
+                  _boosting = YES;
+                  _activeGR = g;
+                  ((void (*)(id, SEL, float))objc_msgSend)(vlc, setSel, kBoostRate);
+                  [self showBadge];
+                  [self startWatchdog];
+                  return;
+              }
+              AVPlayer *p = SFActiveAV();
+              if (p) {
+                  float cur = p.rate;
+                  if (cur >= kBoostRate - 0.05f) return;
+                  _restore = cur > 0.05f ? cur : 1.0f;
+                  _av = p;
+                  _vlc = nil;
+                  _boosting = YES;
+                  _activeGR = g;
+                  p.rate = kBoostRate;
+                  [self showBadge];
+                  [self startWatchdog];
+              }
+          }
+
+          // Volta IMEDIATAMENTE à velocidade normal. Pode ser chamado várias vezes.
+          - (void)endBoost {
+              [_watchdog invalidate];
+              _watchdog = nil;
+              if (!_boosting) {
+                  [self hideBadge];
+                  return;
+              }
+              _boosting = NO;
+              _activeGR = nil;
+              float target = (_restore > 0.05f && _restore < kBoostRate - 0.05f) ? _restore : 1.0f;
+
+              id vlc = _vlc;
+              _vlc = nil;
+              if (vlc) {
+                  SEL setSel = NSSelectorFromString(@"setRate:");
+                  if ([vlc respondsToSelector:setSel]) ((void (*)(id, SEL, float))objc_msgSend)(vlc, setSel, target);
+                  [self reassertVLC:vlc target:target];
+              }
+              AVPlayer *p = _av;
+              _av = nil;
+              if (p) {
+                  if (p.timeControlStatus != AVPlayerTimeControlStatusPaused) p.rate = target;
+                  [self reassertAV:p target:target];
+              }
+              [self hideBadge];
+          }
+
+          - (void)reassertVLC:(id)vlc target:(float)target {
+              __weak id wv = vlc;
+              __weak SFHandler *ws = self;
+              void (^fix)(void) = ^{
+                  id v = wv;
+                  SFHandler *s = ws;
+                  if (!v || !s || s->_boosting) return;
+                  SEL rateSel = NSSelectorFromString(@"rate");
+                  SEL setSel = NSSelectorFromString(@"setRate:");
+                  if (![v respondsToSelector:rateSel] || ![v respondsToSelector:setSel]) return;
+                  if (((float (*)(id, SEL))objc_msgSend)(v, rateSel) >= kBoostRate - 0.05f) {
+                      ((void (*)(id, SEL, float))objc_msgSend)(v, setSel, target);
+                  }
+              };
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), fix);
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), fix);
+          }
+
+          - (void)reassertAV:(AVPlayer *)p target:(float)target {
+              __weak AVPlayer *wp = p;
+              __weak SFHandler *ws = self;
+              void (^fix)(void) = ^{
+                  AVPlayer *q = wp;
+                  SFHandler *s = ws;
+                  if (!q || !s || s->_boosting) return;
+                  if (q.rate >= kBoostRate - 0.05f) q.rate = target;
+              };
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), fix);
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), fix);
+          }
+
+          // Rede de segurança: se o fim do gesto nunca chegar, não deixa preso em 2x.
+          - (void)startWatchdog {
+              [_watchdog invalidate];
+              __weak SFHandler *ws = self;
+              _watchdog = [NSTimer scheduledTimerWithTimeInterval:0.3 repeats:YES block:^(NSTimer *t) {
+                  SFHandler *s = ws;
+                  if (!s) {
+                      [t invalidate];
+                      return;
+                  }
+                  UILongPressGestureRecognizer *g = s->_activeGR;
+                  BOOL alive = g && (g.state == UIGestureRecognizerStateBegan || g.state == UIGestureRecognizerStateChanged);
+                  if (!alive) [s endBoost];
+              }];
+          }
+
+          - (void)showBadge {
+              [self hideBadge];
+              UIWindow *w = SFKeyWindow();
+              if (!w) return;
+              UILabel *l = [UILabel new];
+              l.text = @"▶▶ 2×";
+              l.font = [UIFont boldSystemFontOfSize:15];
+              l.textColor = [UIColor whiteColor];
+              l.textAlignment = NSTextAlignmentCenter;
+              l.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+              l.layer.cornerRadius = 14.0;
+              l.layer.masksToBounds = YES;
+              l.userInteractionEnabled = NO;
+              [l sizeToFit];
+              CGRect f = l.frame;
+              f.size.width += 24.0;
+              f.size.height = 28.0;
+              f.origin = CGPointMake((w.bounds.size.width - f.size.width) / 2.0, MAX(w.safeAreaInsets.top, 12.0) + 16.0);
+              l.frame = f;
+              [w addSubview:l];
+              _badge = l;
+          }
+
+          - (void)hideBadge {
+              [_badge removeFromSuperview];
+              _badge = nil;
+          }
+
+          @end
+
+          static void SFInstallOnWindow(UIWindow *w) {
+              if (!w || w.windowLevel >= UIWindowLevelAlert) return;
+              NSString *n = NSStringFromClass([w class]);
+              if ([n hasPrefix:@"_"] || [n containsString:@"TextEffects"] || [n containsString:@"RemoteKeyboard"]) return;
+              if (objc_getAssociatedObject(w, kWindowKey)) return;
+              SFHandler *h = [SFHandler shared];
+
+              UITapGestureRecognizer *panel =
+                  [[UITapGestureRecognizer alloc] initWithTarget:h action:@selector(onThreeFingerTap:)];
+              panel.numberOfTouchesRequired = 3;
+              panel.numberOfTapsRequired = 1;
+              panel.cancelsTouchesInView = NO;
+              panel.delaysTouchesBegan = NO;
+              panel.delaysTouchesEnded = NO;
+              panel.delegate = h;
+              [w addGestureRecognizer:panel];
+
+              UILongPressGestureRecognizer *lp =
+                  [[UILongPressGestureRecognizer alloc] initWithTarget:h action:@selector(onLongPress:)];
+              lp.minimumPressDuration = 0.45;
+              lp.cancelsTouchesInView = NO;
+              lp.delaysTouchesBegan = NO;
+              lp.delaysTouchesEnded = NO;
+              lp.delegate = h;
+              [w addGestureRecognizer:lp];
+
+              objc_setAssociatedObject(w, kWindowKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+          }
+
+          static void SFInstallEverywhere(void) {
+              for (UIWindow *w in SFAllWindows()) {
+                  SFInstallOnWindow(w);
+              }
+          }
+
+          #pragma mark - Inicialização
+
+          static void SFRegisterObservers(void) {
+              NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+              NSOperationQueue *mq = [NSOperationQueue mainQueue];
+              void (^onEvent)(NSNotification *) = ^(NSNotification *n) {
+                  SFInstallHooks();
+                  SFInstallEverywhere();
+              };
+              [nc addObserverForName:UIWindowDidBecomeVisibleNotification object:nil queue:mq usingBlock:onEvent];
+              [nc addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:mq usingBlock:onEvent];
+              [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:mq usingBlock:onEvent];
+              if (@available(iOS 13.0, *)) {
+                  [nc addObserverForName:UISceneDidActivateNotification object:nil queue:mq usingBlock:onEvent];
+              }
+              [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:mq
+                          usingBlock:^(NSNotification *n) {
+                  [[SFHandler shared] endBoost];   // nunca vai para o fundo preso em 2x
+              }];
+          }
+
+          __attribute__((constructor))
+          static void SFInit(void) {
+              static BOOL done = NO;
+              if (done) return;
+              done = YES;
+              SFLoadFlags();
+              SFInstallHooks();
+              SFInstallSubtitleSniffer();
+              SFRegisterObservers();
+              SFApplyStatsFlag();
+          }
+          SF_EOF
+
+      - name: Compilar StreamFlixPlus.dylib
+        run: |
+          xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc -O2 \
+            -miphoneos-version-min=13.0 -Wno-deprecated-declarations \
+            -framework Foundation -framework CoreGraphics -framework UIKit \
+            -framework AVFoundation -framework QuartzCore \
+            -install_name @rpath/StreamFlixPlus.dylib \
+            -o StreamFlixPlus.dylib StreamFlixPlus.m
+
+      - name: Verificar o arquivo gerado
+        run: |
+          ls -la StreamFlixPlus.dylib
+          lipo -info StreamFlixPlus.dylib
+          otool -L StreamFlixPlus.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StreamFlixPlus
+          path: StreamFlixPlus.dylib
